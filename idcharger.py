@@ -1,96 +1,100 @@
-import requests
-from settings import Settings
 import logging
-import threading
+import math
+import time
+
+import requests
 import urllib3
+
+# The charger uses a self-signed certificate.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+LOGIN_PATH = '/api/v1/auth/login'
+CT_COIL_PATH = '/api/v1/evse-settings/ct-coil-measured-current'
+TOKEN_MAX_AGE_SECONDS = 240     # the charger's tokens last about 5 minutes
+MAX_FAILED_LOGIN_REPLIES = 3    # the charger locks the password after 5 failed logins
+
+
+class AuthError(Exception):
+    """The login failed in a way that must not be retried automatically.
+
+    The charger locks the password (PUK needed) after a few failed logins.
+    """
 
 
 class IdCharger:
-    def __init__(self, settings):
-        self.settings = settings
-        self.loginUrl = '/api/v1/auth/login'
-        self.refreshUrl = '/api/v1/auth/refresh'
-        self.ctCoilUrl = '/api/v1/evse-settings/ct-coil-measured-current'
-        self.access_token = None
-        self.refresh_token = None
-        self.ct1 = 0.0
-        self.ct2 = 0.0
-        self.ct3 = 0.0
-        self.update_access_token()
+    """Reads the CT coil currents from the VW ID. Charger local API (read only)."""
 
-    def login(self):
-        try:
-            logging.info("Try to login on Id Charger")
-            login_response = requests.post(
-                url=self.settings.host+self.loginUrl,
-                json={"password": self.settings.password},
-                verify=False, timeout=30)
-            if login_response.status_code != requests.codes.ok:
-                logging.error("Login failed, status: %s", login_response.status_code)
-                self.access_token = None
-                self.refresh_token = None
-                return
-            self.access_token = login_response.json().get('access_token')
-            self.refresh_token = login_response.json().get('refresh')
-        except Exception as e:
-            logging.error("Login Id Charger failed: %s", str(e))
-            self.access_token = None
+    def __init__(self, host, password, timeout=10):
+        host = host.strip().rstrip('/')
+        if not host.startswith(('http://', 'https://')):
+            host = 'https://' + host
+        self.base_url = host
+        self._password = password
+        self._timeout = timeout
+        self._session = requests.Session()
+        self._session.verify = False
+        self._token = None
+        self._token_time = 0.0
+        self._failed_login_replies = 0
 
-    def refresh(self):
-        try:
-            logging.info("Try to refresh token on Id Charger")
-            refresh_response = requests.post(
-                url=self.settings.host+self.refreshUrl,
-                json={"refresh_token": self.refresh_token},
-                verify=False, timeout=30)
-            if refresh_response.status_code != requests.codes.ok:
-                logging.error("Refresh failed, status: %s", refresh_response.status_code)
-                self.access_token = None
-                return False
-            self.access_token = refresh_response.json().get('access_token')
-        except Exception as e:
-            logging.error("Refresh access token for Id Charger failed: %s", str(e))
-            self.access_token = None
+    def _login(self):
+        logging.info("Logging in on ID Charger at %s", self.base_url)
+        # Network errors (no reply) raise here and are retried by the caller:
+        # they never reach the charger's password check.
+        response = self._session.post(self.base_url + LOGIN_PATH,
+                                      json={'password': self._password},
+                                      timeout=self._timeout)
+        if 400 <= response.status_code < 500:
+            raise AuthError("login got HTTP %d, check host and password" % response.status_code)
+        token = None
+        if response.ok:
+            try:
+                body = response.json()
+                token = body.get('access_token') if isinstance(body, dict) else None
+            except ValueError:
+                token = None
+            if not token:
+                raise AuthError("login reply HTTP %d has no access token" % response.status_code)
+        if not token:
+            # Any other reply (e.g. 5xx) might still count as a failed login on the charger.
+            self._failed_login_replies += 1
+            if self._failed_login_replies >= MAX_FAILED_LOGIN_REPLIES:
+                raise AuthError("login failed %d times in a row (last HTTP %d)"
+                                % (self._failed_login_replies, response.status_code))
+            response.raise_for_status()
+            raise RuntimeError("login failed, HTTP %d" % response.status_code)
+        self._failed_login_replies = 0
+        self._token = token
+        self._token_time = time.monotonic()
+        logging.info("Logged in on ID Charger")
 
-    def update_access_token(self):
-        try:
-            if self.refresh_token == None:
-                if self.login():
-                    raise Exception("Login failed")
-            else:
-                if not refresh():
-                    if self.login():
-                        raise Exception("Login failed")
-            self.token_refresh_timer = threading.Timer(120, self.update_access_token)
-            self.token_refresh_timer.start()
+    def read_ct_currents(self):
+        """Return (CT1, CT2, CT3) in A.
 
-        except Exception as e:
-            logging.error("Update access token for Id Charger failed: %s", str(e))
-            self.access_token = None
-            self.refresh_token = None
+        Logs in when there is no token or it is old, and once more if the charger
+        rejects the token (HTTP 401/403).
+        """
+        if self._token and time.monotonic() - self._token_time > TOKEN_MAX_AGE_SECONDS:
+            self._token = None
+        for attempt in (1, 2):
+            if self._token is None:
+                self._login()
+            response = self._session.get(self.base_url + CT_COIL_PATH,
+                                         headers={'Authorization': 'Bearer ' + self._token},
+                                         timeout=self._timeout)
+            if response.status_code in (401, 403) and attempt == 1:
+                logging.info("Access token rejected, logging in again")
+                self._token = None
+                continue
+            if not response.ok:
+                self._token = None
+                response.raise_for_status()
+            data = response.json()
+            values = tuple(float(data[key]) for key in ('CT1', 'CT2', 'CT3'))
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError("non-finite CT value: %r" % (values,))
+            return values
+        raise RuntimeError("unreachable")
 
-    def stop(self):
-        self.token_refresh_timer.cancel()
-
-    def fetch_values(self):
-        try:
-            headers = {
-                'Authorization': 'Bearer ' + self.access_token
-            }
-            logging.info("Try to fetch values")
-            ct_coil_response = requests.get(
-                url=self.settings.host+self.ctCoilUrl,
-                headers=headers, verify=False, timeout=10)
-            if ct_coil_response.status_code != requests.codes.ok:
-                logging.error("Fetch failed, status: %s", ct_coil_response.status_code)
-                return False
-            logging.info("Values fetched")
-            self.ct1 = float(ct_coil_response.json().get('CT1'))
-            self.ct2 = float(ct_coil_response.json().get('CT2'))
-            self.ct3 = float(ct_coil_response.json().get('CT3'))
-            return True
-        except Exception as e:
-            logging.info("Fetch values failed: %s", str(e))
-            return False
-
+    def close(self):
+        self._session.close()

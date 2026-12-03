@@ -1,14 +1,11 @@
 {
     "name": "VW Id Charger",
-    "description": "Support for the wall charger from VW",
-    "version": "0.0.4",
+    "description": "Reads the CT coil currents from the VW ID. Charger and publishes them to Home Assistant via MQTT",
+    "version": "0.1.0",
     "slug": "vwidcharger",
     "arch": [
         "aarch64",
-        "amd64",
-        "armhf",
-        "armv7",
-        "i386"],
+        "amd64"],
     "host_network": true,
     "options": {
         "host": "",
@@ -20,10 +17,10 @@
     },
     "schema": {
         "host": "str",
-        "password": "str",
+        "password": "password",
         "mqttBroker": "str",
-        "mqttPort": "int",
-        "mqttUser": "str",
-        "mqttPassword": "str"
+        "mqttPort": "port",
+        "mqttUser": "str?",
+        "mqttPassword": "password?"
     }
 }
